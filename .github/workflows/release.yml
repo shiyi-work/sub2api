@@ -39,6 +39,9 @@ env:
 
 jobs:
   prepare:
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     outputs:
       source_dir: ${{ steps.layout.outputs.dir }}
@@ -51,6 +54,12 @@ jobs:
       simple: ${{ steps.plan.outputs.simple }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
     steps:
+      - name: Require an authorized workflow ref before building
+        if: ${{ github.repository_owner == 'shiyi-work' && !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        shell: bash
+        run: |
+          echo "::error::Select main as the workflow ref and use the release inputs for the target revision."
+          exit 1
       - name: Checkout workflow tooling
         uses: actions/checkout@v6
         with:
@@ -83,18 +92,40 @@ jobs:
           # manual re-release of an older tag may bypass this.
           if [[ "$ALLOW_VERSION_MISMATCH" == true ]]; then args+=(--allow-version-mismatch); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" plan "${args[@]}"
-      - uses: actions/upload-artifact@v7
+      - name: Load only the artifact action from this workflow revision
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: .artifact-tool
+          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        with:
+          operation: upload
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: release-tooling
           path: ${{ runner.temp }}/release-tools/
           retention-days: 1
-      - uses: actions/upload-artifact@v7
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
+          operation: upload
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: version-file
           path: ${{ steps.layout.outputs.dir }}/backend/cmd/server/VERSION
           retention-days: 1
 
   build-frontend:
+    permissions:
+      contents: read
+      id-token: write
     needs: prepare
     runs-on: ubuntu-latest
     steps:
@@ -113,13 +144,30 @@ jobs:
         working-directory: ${{ needs.prepare.outputs.source_dir }}/frontend
       - run: pnpm run build
         working-directory: ${{ needs.prepare.outputs.source_dir }}/frontend
-      - uses: actions/upload-artifact@v7
+      - name: Load only the artifact action from this workflow revision
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: .artifact-tool
+          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        with:
+          operation: upload
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: frontend-dist
           path: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
           retention-days: 1
 
   build-binaries:
+    permissions:
+      contents: read
+      id-token: write
     needs: [prepare, build-frontend]
     runs-on: ubuntu-latest
     strategy:
@@ -133,16 +181,40 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
+      - name: Load only the artifact action from this workflow revision
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: .artifact-tool
+          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        with:
+          operation: download
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: release-tooling
           path: ${{ runner.temp }}/release-tools/
-      - uses: actions/download-artifact@v8
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
+          operation: download
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: version-file
           path: ${{ needs.prepare.outputs.source_dir }}/backend/cmd/server/
-      - uses: actions/download-artifact@v8
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
+          operation: download
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: frontend-dist
           path: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
       - uses: actions/setup-go@v6
@@ -192,8 +264,13 @@ jobs:
           TARGET_ARCH: ${{ matrix.goarch }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: python "$RUNNER_TEMP/release-tools/release_matrix.py" collect --version "$RELEASE_VERSION" --sha "$RELEASE_SHA" --goos "$TARGET_OS" --goarch "$TARGET_ARCH" --output matrix-output
-      - uses: actions/upload-artifact@v7
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
+          operation: upload
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: release-binary-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ${{ needs.prepare.outputs.source_dir }}/matrix-output/
           if-no-files-found: error
@@ -211,6 +288,7 @@ jobs:
     needs: [prepare, build-binaries]
     runs-on: ubuntu-latest
     permissions:
+      id-token: write
       contents: write
       packages: write
     env:
@@ -224,12 +302,31 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
+      - name: Load only the artifact action from this workflow revision
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          path: .artifact-tool
+          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        with:
+          operation: download
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: release-tooling
           path: ${{ runner.temp }}/release-tools/
-      - uses: actions/download-artifact@v8
+      - uses: ./.artifact-tool/.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
+          operation: download
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           pattern: release-binary-*
           path: ${{ needs.prepare.outputs.source_dir }}/release-input
           merge-multiple: true
@@ -302,9 +399,13 @@ jobs:
           GITHUB_REPO_OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
       - name: Upload dry-run checksums and metadata
-        if: ${{ env.DRY_RUN == 'true' }}
-        uses: actions/upload-artifact@v7
+        if: ${{ (env.DRY_RUN == 'true') && github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        uses: ./.artifact-tool/.github/actions/s3-artifact
         with:
+          operation: upload
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: release-dry-run-report
           path: |
             ${{ needs.prepare.outputs.source_dir }}/dist/checksums.txt
