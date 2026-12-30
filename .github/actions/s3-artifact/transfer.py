@@ -2,15 +2,36 @@
 import fnmatch
 import glob
 import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
 env = os.environ
+BUCKET = "shiyi-work-repos-apse1"
+REGION = "ap-southeast-1"
+REPOSITORY_ID = "1503367311"
+PROJECT = f"sub2api/v1/{REPOSITORY_ID}/"
+SHARED_PLAN_BYTES = 5_000_000_000
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?"
+
+
+def run_prefix():
+    if (env.get("GITHUB_REPOSITORY") != "shiyi-work/sub2api"
+            or env.get("GITHUB_REPOSITORY_ID") != REPOSITORY_ID
+            or env.get("ARTIFACT_BUCKET") != BUCKET or env.get("ARTIFACT_REGION") != REGION):
+        raise ValueError("Unexpected repository or storage destination")
+    for field in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+        if not re.fullmatch(r"[1-9][0-9]*", env.get(field, "")):
+            raise ValueError("Invalid workflow run or attempt")
+    return PROJECT + env["GITHUB_RUN_ID"] + "/"
 
 
 def check_name(name):
@@ -63,6 +84,123 @@ def files(paths):
             yield f, relative
 
 
+def check_stream(stream):
+    # Also inspect bytes inside the platform archives. Keep secrets out of errors.
+    tail = b""
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        data = tail + chunk
+        if re.search(rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----|"
+                     rb"(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-zA-Z0-9]{36}", data):
+            raise ValueError("Unexpected credential material")
+        tail = data[-128:]
+
+
+def check_archive(path, source, windows):
+    """Allow only the release binary and distribution files from the selected commit."""
+    sha = env["RELEASE_SHA"]
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Expected a full release commit SHA")
+    binary = "sub2api.exe" if windows else "sub2api"
+    seen = set()
+
+    def member(name, stream):
+        name = name.removeprefix("./")
+        member_parts(name)
+        if name in seen:
+            raise ValueError("Duplicate release member")
+        seen.add(name)
+        if name == binary:
+            check_stream(stream)
+            return
+        # GoReleaser ships documented sample templates, never a runtime config.
+        allowed = (r"LICENSE|README(?:_[A-Z]+)?\.md|deploy/(?:\.env\.example|\.gitignore|"
+                   r"config\.example\.yaml|docker-compose(?:\.dev|\.local|\.standalone)?\.yml|"
+                   r"Caddyfile|Dockerfile|Makefile|codex-instructions\.md\.tmpl|"
+                   r"sub2api(?:-datamanagementd)?\.service|(?:tests/)?[\w.-]+\.(?:md|sh)|"
+                   r"tests/fixtures/(?:bin/(?:container|curl)|linux/(?:plutil|stat)))")
+        if not re.fullmatch(allowed, name):
+            raise ValueError("Unexpected release member")
+        # Build hooks can change the checkout. Use original Git bytes, without
+        # passing any job credentials or permitting a partial-clone fetch.
+        blob = subprocess.run(
+            ["git", "cat-file", "blob", f"{sha}:./{name}"], cwd=source, capture_output=True,
+            env={"PATH": env["PATH"], "HOME": env["HOME"], "GIT_NO_LAZY_FETCH": "1",
+                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "",
+                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+        if blob.returncode or stream.read(len(blob.stdout) + 1) != blob.stdout:
+            raise ValueError("Unexpected release member or changed template")
+        check_stream(io.BytesIO(blob.stdout))
+
+    if windows:
+        with zipfile.ZipFile(path) as archive:
+            for entry in archive.infolist():
+                if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 not in (0, 0o100000):
+                    raise ValueError("Unexpected release entry type")
+                with archive.open(entry) as stream:
+                    member(entry.filename, stream)
+    else:
+        with tarfile.open(path, "r:gz") as archive:
+            for entry in archive:
+                if not entry.isfile():
+                    raise ValueError("Unexpected release entry type")
+                with archive.extractfile(entry) as stream:
+                    member(entry.name, stream)
+    if binary not in seen:
+        raise ValueError("Missing release binary")
+
+
+def validate_upload(name, entries):
+    """Bind each workflow artifact to its expected source and file set."""
+    names = {relative for _, relative in entries}
+    workspace = Path(env["GITHUB_WORKSPACE"]).resolve()
+    # Historical tags can have the application at the checkout root.
+    source = workspace / "sub2api" if (workspace / "sub2api/.goreleaser.yaml").is_file() else workspace
+    archive = None
+    if name == "release-tooling":
+        root = Path(env["RUNNER_TEMP"]).resolve() / "release-tools"
+        allowed = names == {"release_matrix.py", "requirements-release.txt", "release-images.sh"}
+    elif name == "version-file":
+        root = source / "backend/cmd/server"
+        allowed = names == {"VERSION"}
+    elif name == "frontend-dist":
+        root = source / "backend/internal/web/dist"
+        allowed = "index.html" in names and all(
+            n in ("index.html", "logo.svg") or re.fullmatch(r"assets/[\w.-]+\.(?:js|css|svg)", n)
+            for n in names)
+    elif name == "release-dry-run-report":
+        root = source / "dist"
+        required = {"artifacts.json", "metadata.json"}
+        if env.get("SIMPLE_RELEASE") != "true":
+            required.add("checksums.txt")
+        allowed = env.get("DRY_RUN") == "true" and required <= names <= required | {"checksums.txt"}
+    elif match := re.fullmatch(r"release-binary-((?:linux|darwin)-(?:amd64|arm64)|windows-amd64)", name):
+        root = source / "matrix-output"
+        goos, arch = match[1].split("-")
+        version = env["RELEASE_VERSION"]
+        if not re.fullmatch(VERSION, version):
+            raise ValueError("Invalid release version")
+        suffix = "zip" if goos == "windows" else "tar.gz"
+        archive = f"sub2api_{version}_{goos}_{arch}.{suffix}"
+        manifest = f"manifest-{match[1]}.json"
+        allowed = names == {archive, manifest}
+    else:
+        raise ValueError("Unsupported release artifact")
+    if not allowed or any(path.resolve() != root / relative for path, relative in entries):
+        raise ValueError("Unexpected artifact source or files")
+    for path, relative in entries:
+        if relative != archive:
+            with path.open("rb") as stream:
+                check_stream(stream)
+    if name == "version-file" and not re.fullmatch(VERSION, (root / "VERSION").read_text().strip()):
+        raise ValueError("Invalid release version")
+    if archive:
+        expected = {"sha": env["RELEASE_SHA"], "version": version, "target": {"goos": goos, "goarch": arch},
+                    "archive": archive, "sha256": digest(root / archive)}
+        if json.loads((root / manifest).read_text()) != expected:
+            raise ValueError("Release manifest or checksum mismatch")
+        check_archive(root / archive, source, goos == "windows")
+
+
 def require_new_object(params, **kwargs):
     # upload_file does not expose the conditional-write header in ExtraArgs.
     params["IfNoneMatch"] = "*"
@@ -82,8 +220,11 @@ def upload(s3, bucket, prefix, tmp):
     level = int(env["ARTIFACT_LEVEL"])
     archive = tmp / "artifact.zip"
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
+    entries = list(files(env["ARTIFACT_PATH"]))
+    if entries:
+        validate_upload(name, entries)
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
-        for f, relative in files(env["ARTIFACT_PATH"]):
+        for f, relative in entries:
             z.write(f, relative)
         if not z.namelist():
             policy = env["ARTIFACT_MISSING"]
@@ -92,6 +233,8 @@ def upload(s3, bucket, prefix, tmp):
             if policy != "ignore":
                 print("::warning::No matching artifact files")
             return
+    if archive.stat().st_size > SHARED_PLAN_BYTES:
+        raise ValueError("Artifact exceeds the shared 5 GB plan")
     sha = digest(archive)
     metadata = {"sha256": sha, "revision": env["GITHUB_SHA"]}
     s3.upload_file(str(archive), bucket, key, ExtraArgs={
@@ -171,31 +314,37 @@ def download(s3, bucket, prefix, tmp):
         print("Verified " + key)
 
 
-def main():
+def client():
+    if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
+        raise ValueError("Missing temporary AWS credentials")
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
-    if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
-        raise ValueError("Missing temporary AWS credentials")
-    s3 = boto3.client("s3", region_name=env["ARTIFACT_REGION"],
+    s3 = boto3.client("s3", region_name=REGION,
                       config=Config(retries={"mode": "standard", "max_attempts": 4}))
     protect_writes(s3)
-    bucket = env["ARTIFACT_BUCKET"]
-    repo = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/"
-    prefix = repo + env["GITHUB_RUN_ID"] + "/"
+    return s3
+
+
+def main():
+    prefix = run_prefix()
     op = env["ARTIFACT_OP"]
     if op not in ("upload", "download", "check-new"):
         raise ValueError("Invalid artifact operation")
+    if op == "download" and env["ARTIFACT_ID"]:
+        # Reject foreign keys before even listing this run.
+        select([env["ARTIFACT_ID"]], prefix, int(env["GITHUB_RUN_ATTEMPT"]), "", "", "")
+    s3 = client()
     if op == "check-new":
-        # Only used inside the serialized, single-build release workflow.
-        # Retry its failed publisher; never rebuild an already stored bundle.
-        suffix = "/" + check_name(env["ARTIFACT_NAME"]) + ".zip"
-        for key in keys(s3, bucket, repo):
-            if key.endswith(suffix):
-                raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {key.split('/')[2]}")
+        # Look for an earlier build of this bundle only within this project.
+        filename = check_name(env["ARTIFACT_NAME"]) + ".zip"
+        bundle = re.compile(re.escape(PROJECT) + r"([1-9][0-9]*)/[1-9][0-9]*/" + re.escape(filename))
+        for key in keys(s3, BUCKET, PROJECT):
+            if match := bundle.fullmatch(key):
+                raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {match[1]}")
         return
     with tempfile.TemporaryDirectory(dir=env["RUNNER_TEMP"]) as folder:
-        {"upload": upload, "download": download}[op](s3, bucket, prefix, Path(folder))
+        {"upload": upload, "download": download}[op](s3, BUCKET, prefix, Path(folder))
 
 
 if __name__ == "__main__":
