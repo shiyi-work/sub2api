@@ -186,7 +186,7 @@ jobs:
           DIGEST: ${{ steps.pack.outputs.digest }}
         run: |
           [[ "$ID" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
-          echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$LABEL=$ID:$DIGEST:$RELEASE_SHA:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   transfer-frontend:
     needs: [prepare, build-frontend]
@@ -333,7 +333,7 @@ jobs:
           DIGEST: ${{ steps.pack.outputs.digest }}
         run: |
           [[ "$ID" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
-          echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$LABEL=$ID:$DIGEST:$RELEASE_SHA:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Save updated target cache
         if: ${{ steps.go-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
@@ -509,7 +509,7 @@ jobs:
           DIGEST: ${{ steps.pack.outputs.digest }}
         run: |
           [[ "$ID" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
-          echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "$LABEL=$ID:$DIGEST:$RELEASE_SHA:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
       # Update DockerHub description
       - name: Update DockerHub description

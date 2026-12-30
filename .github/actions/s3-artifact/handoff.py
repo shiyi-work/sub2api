@@ -52,9 +52,11 @@ def bindings(kind):
     ids = set()
     for label in labels:
         value = outputs[label]
-        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{64}", value):
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{64}(:[0-9a-f]{40}){2}", value):
             raise ValueError("Invalid producer artifact ID or digest")
-        ident, digest = value.split(":")
+        ident, digest, source, workflow = value.split(":")
+        if source != os.environ["RELEASE_SHA"] or workflow != os.environ["GITHUB_SHA"]:
+            raise ValueError("Producer and consumer commits differ")
         if ident in ids:
             raise ValueError("Duplicate artifact ID")
         ids.add(ident)

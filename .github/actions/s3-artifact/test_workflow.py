@@ -159,7 +159,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(send["with"]["if-no-files-found"], "error")
             self.assertEqual(bind["env"], {"LABEL": label, "ID": "${{ steps.send.outputs.artifact-id }}",
                                            "DIGEST": "${{ steps.pack.outputs.digest }}"})
-            self.assertIn('echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"', bind["run"])
+            self.assertIn('echo "$LABEL=$ID:$DIGEST:$RELEASE_SHA:$GITHUB_SHA" >> "$GITHUB_OUTPUT"', bind["run"])
             labels = ["release-binary-" + t for t in targets] if kind == "binaries" else [label]
             self.assertEqual(job["outputs"], {key: "${{ steps.bind.outputs['" + key + "'] }}" for key in labels})
             if kind == "report":

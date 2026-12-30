@@ -10,7 +10,7 @@ jobs:
     if: ${{ github.repository == 'shiyi-work/sub2api' && github.repository_id == '1503367311' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     outputs:
-      frontend-dist: ${{ steps.send.outputs.artifact-id }}:${{ steps.pack.outputs.digest }}
+      frontend-dist: ${{ steps.send.outputs.artifact-id }}:${{ steps.pack.outputs.digest }}:${{ github.sha }}:${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,6 +30,7 @@ jobs:
         run: |
           mkdir -p "$ARTIFACT_PATH"
           printf '%s\n' 'sub2api synthetic artifact' > "$ARTIFACT_PATH/index.html"
+          TZ=UTC touch -t 200001010000 "$ARTIFACT_PATH/index.html"
           python -I .github/actions/s3-artifact/transfer.py pack
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: send
@@ -79,6 +80,7 @@ jobs:
         env:
           HANDOFF_DIR: ${{ runner.temp }}/received
           HANDOFF_DEST: ${{ runner.temp }}/verified
+          RELEASE_SHA: ${{ github.sha }}
           HANDOFF_KIND: frontend
           HANDOFF_BINDINGS: ${{ toJSON(needs.sample.outputs) }}
         run: |

@@ -21,7 +21,7 @@ class Handoff(unittest.TestCase):
         self.output = root / "output"
         self.enterContext(patch.dict(os.environ, clear=True, HANDOFF_DIR=str(self.folder),
                                      HANDOFF_DEST=str(root / "dist"), GITHUB_OUTPUT=str(self.output),
-                                     RELEASE_VERSION="1.2.3", RELEASE_SHA="a" * 40))
+                                     RELEASE_VERSION="1.2.3", RELEASE_SHA="a" * 40, GITHUB_SHA="b" * 40))
         self.run_child = self.enterContext(patch.object(subprocess, "run"))
 
     def stage(self, kind, targets=()):
@@ -36,9 +36,19 @@ class Handoff(unittest.TestCase):
             path = self.folder / (label + ".zip")
             with zipfile.ZipFile(path, "w") as z:
                 z.writestr("fixture", label)
-            bindings[label] = f"{index}:" + hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            bindings[label] = f"{index}:{digest}:{os.environ['RELEASE_SHA']}:{os.environ['GITHUB_SHA']}"
         os.environ.update(HANDOFF_KIND=kind, HANDOFF_BINDINGS=json.dumps(bindings))
         return bindings
+
+    def test_stale_job_outputs_rejected_before_listing_or_transfer(self):
+        self.stage("frontend")
+        for field in ("GITHUB_SHA", "RELEASE_SHA"):
+            for operation in ("plan", "relay", "unpack"):
+                with patch.dict(os.environ, {field: "c" * 40}), self.assertRaisesRegex(ValueError, "commits differ"):
+                    handoff.main(operation)
+        self.run_child.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_full_matrix_order_and_digest_binding(self):
         targets = [("linux", "amd64"), ("linux", "arm64"), ("darwin", "arm64"),
@@ -91,7 +101,7 @@ class Handoff(unittest.TestCase):
 
     def test_reject_invalid_ids_digests_and_duplicate_json(self):
         self.stage("frontend")
-        digest = "a" * 64
+        digest = "a" * 64 + ":" + "a" * 40 + ":" + "b" * 40
         for bad in ("0:" + digest, "01:" + digest, "1:" + digest.upper(), "1:" + digest + "\n",
                     "1:" + digest[:63], 1, None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -106,7 +116,7 @@ class Handoff(unittest.TestCase):
         bindings = self.stage("binaries", [("linux", "amd64"), ("linux", "arm64")])
         first, second = bindings
         for bad in ({}, {first: bindings[first]}, {**bindings, "extra": "3:" + "c" * 64},
-                    {**bindings, second: "1:" + "d" * 64}):
+                    {**bindings, second: "1:" + bindings[second].split(":", 1)[1]}):
             with self.subTest(bad=bad), patch.dict(os.environ, HANDOFF_BINDINGS=json.dumps(bad)):
                 with self.assertRaises(ValueError):
                     handoff.main("plan")
@@ -143,3 +153,82 @@ class Handoff(unittest.TestCase):
                 handoff.main("relay")
             path.unlink()
         self.run_child.assert_not_called()
+
+
+class HandoffProcesses(unittest.TestCase):
+    """Exercise the same isolated Python invocations as the jobs, using a local S3 stand-in."""
+
+    def test_synthetic_page_through_transfer_and_retry(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scripts = Path(__file__).resolve().parent
+        sdk = root / "fake-sdk"
+        (sdk / "botocore").mkdir(parents=True)
+        (sdk / "botocore/__init__.py").touch()
+        (sdk / "botocore/config.py").write_text("def Config(**kwargs): return kwargs\n")
+        (sdk / "boto3.py").write_text("""
+import json
+from pathlib import Path
+import shutil
+from unittest.mock import Mock
+
+def client(service, region_name, config):
+    assert service == "s3" and region_name == "ap-southeast-1"
+    return Bucket()
+
+class Bucket:
+    meta = Mock()
+    root = Path("fake-bucket")
+    prefix = "sub2api/v1/1503367311/123/"
+
+    def get_paginator(self, operation):
+        assert operation == "list_objects_v2"
+        return self
+
+    def paginate(self, Bucket, Prefix):
+        assert Bucket == "shiyi-work-repos-apse1" and Prefix == self.prefix
+        yield {"Contents": [{"Key": str(p.relative_to(self.root))} for p in (self.root / Prefix).glob("*/*.zip")]}
+
+    def upload_file(self, src, bucket, key, ExtraArgs):
+        assert bucket == "shiyi-work-repos-apse1" and key == self.prefix + "1/frontend-dist.zip"
+        assert ExtraArgs["ACL"] == "bucket-owner-full-control"
+        path = self.root / key
+        path.parent.mkdir(parents=True)
+        with path.open("xb") as dest:
+            dest.write(Path(src).read_bytes())
+        path.with_suffix(".json").write_text(json.dumps(ExtraArgs))
+
+    def head_object(self, Bucket, Key):
+        return json.loads((self.root / Key).with_suffix(".json").read_text())
+
+    def download_file(self, bucket, key, dest):
+        shutil.copyfile(self.root / key, dest)
+""")
+        output = root / "outputs"
+        env = {"GITHUB_OUTPUT": str(output), "GITHUB_WORKSPACE": str(root), "RUNNER_TEMP": str(root),
+               "GITHUB_SHA": "a" * 40, "RELEASE_SHA": "b" * 40, "GITHUB_RUN_ID": "123",
+               "GITHUB_REPOSITORY": "shiyi-work/sub2api", "GITHUB_REPOSITORY_ID": "1503367311"}
+
+        def run(script, command, **extra):
+            subprocess.run([sys.executable, "-B", "-I", str(scripts / script), command],
+                           cwd=root, env=env | extra, check=True, timeout=15)
+
+        src = root / "backend/internal/web/dist"
+        src.mkdir(parents=True)
+        (src / "index.html").write_bytes(b"synthetic page")
+        archive = root / "handoff/frontend-dist.zip"
+        run("transfer.py", "pack", ARTIFACT_NAME="frontend-dist", ARTIFACT_PATH=str(src),
+            ARTIFACT_ARCHIVE=str(archive))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(output.read_text(), f"digest={digest}\n")
+        binding = f"101:{digest}:{env['RELEASE_SHA']}:{env['GITHUB_SHA']}"
+        env.update(HANDOFF_BINDINGS=json.dumps({"frontend-dist": binding}), HANDOFF_KIND="frontend",
+                   HANDOFF_DIR=str(archive.parent))
+        run("handoff.py", "plan")
+        self.assertIn("ids=101\n", output.read_text())
+        for attempt in ("1", "2"):
+            run("handoff.py", "relay", GITHUB_RUN_ATTEMPT=attempt, ARTIFACT_LIB=str(sdk),
+                ARTIFACT_BUCKET="shiyi-work-repos-apse1", ARTIFACT_REGION="ap-southeast-1",
+                AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture", AWS_SESSION_TOKEN="fixture")
+        self.assertEqual(len(list((root / "fake-bucket").rglob("*.zip"))), 1)
+        run("handoff.py", "unpack", HANDOFF_DEST=str(root / "verified"))
+        self.assertEqual((root / "verified/index.html").read_bytes(), b"synthetic page")
