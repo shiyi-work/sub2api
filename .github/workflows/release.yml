@@ -106,7 +106,7 @@ jobs:
       - name: Detect the Sub2API source layout at the selected ref
         id: layout
         run: bash "$RUNNER_TEMP/release-tools/source-dir.sh"
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - run: python -m pip install -r "$RUNNER_TEMP/release-tools/requirements-release.txt"
@@ -126,10 +126,13 @@ jobs:
           python "$RUNNER_TEMP/release-tools/release_matrix.py" plan "${args[@]}"
 
   build-frontend:
+    outputs:
+      frontend-dist: ${{ steps.bind.outputs['frontend-dist'] }}
     permissions:
       contents: read
-      id-token: write
     needs: prepare
+    env:
+      RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -148,32 +151,68 @@ jobs:
         working-directory: ${{ needs.prepare.outputs.source_dir }}/frontend
       - run: pnpm run build
         working-directory: ${{ needs.prepare.outputs.source_dir }}/frontend
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
       - name: Load only the artifact action from this workflow revision
         if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .artifact-tool
-          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout: /.github/actions/s3-artifact/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      - name: Validate and pack frontend for the isolated transfer
+        id: pack
+        env:
+          ARTIFACT_NAME: frontend-dist
+          ARTIFACT_PATH: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
+          ARTIFACT_ARCHIVE: ${{ runner.temp }}/outgoing/frontend-dist.zip
+        run: python3 -I .artifact-tool/.github/actions/s3-artifact/transfer.py pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: send
         with:
-          operation: upload
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: frontend-dist
-          path: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
-          if-no-files-found: error
+          name: input-frontend-dist-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/outgoing/frontend-dist.zip
           retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: Bind the handoff ID to the producer digest
+        id: bind
+        env:
+          LABEL: frontend-dist
+          ID: ${{ steps.send.outputs.artifact-id }}
+          DIGEST: ${{ steps.pack.outputs.digest }}
+        run: |
+          [[ "$ID" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"
 
-  build-binaries:
+  transfer-frontend:
+    needs: [prepare, build-frontend]
     permissions:
       contents: read
       id-token: write
-    needs: [prepare, build-frontend]
+    uses: ./.github/workflows/transfer-artifacts.yml
+    with:
+      kind: frontend
+      bindings: ${{ toJSON(needs.build-frontend.outputs) }}
+      targets: ${{ needs.prepare.outputs.matrix }}
+      source: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+      simple: ${{ needs.prepare.outputs.simple }}
+      dry: ${{ needs.prepare.outputs.dry_run }}
+
+  build-binaries:
+    outputs:
+      release-binary-linux-amd64: ${{ steps.bind.outputs['release-binary-linux-amd64'] }}
+      release-binary-linux-arm64: ${{ steps.bind.outputs['release-binary-linux-arm64'] }}
+      release-binary-darwin-amd64: ${{ steps.bind.outputs['release-binary-darwin-amd64'] }}
+      release-binary-darwin-arm64: ${{ steps.bind.outputs['release-binary-darwin-arm64'] }}
+      release-binary-windows-amd64: ${{ steps.bind.outputs['release-binary-windows-amd64'] }}
+    permissions:
+      contents: read
+    needs: [prepare, build-frontend, transfer-frontend]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -208,15 +247,26 @@ jobs:
       - name: Use the version validated by prepare
         working-directory: ${{ needs.prepare.outputs.source_dir }}
         run: printf '%s\n' "$RELEASE_VERSION" > backend/cmd/server/VERSION
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          operation: download
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: frontend-dist
-          path: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
+          python-version: '3.12'
+      - name: Check S3 readback handoff ID
+        env:
+          ID: ${{ needs.transfer-frontend.outputs.readback }}
+        run: '[[ "$ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.transfer-frontend.outputs.readback }}
+          path: ${{ runner.temp }}/received
+          merge-multiple: true
+      - name: Verify S3 readback against the original producer before extraction
+        env:
+          HANDOFF_KIND: frontend
+          HANDOFF_DIR: ${{ runner.temp }}/received
+          HANDOFF_BINDINGS: ${{ toJSON(needs.build-frontend.outputs) }}
+          HANDOFF_MATRIX: ${{ needs.prepare.outputs.matrix }}
+          HANDOFF_DEST: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist
+        run: python3 -I .artifact-tool/.github/actions/s3-artifact/handoff.py unpack
       - uses: actions/setup-go@v6
         with:
           go-version-file: ${{ needs.prepare.outputs.source_dir }}/backend/go.mod
@@ -235,9 +285,6 @@ jobs:
           restore-keys: |
             release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles(format('{0}/backend/go.mod', needs.prepare.outputs.source_dir), format('{0}/backend/go.sum', needs.prepare.outputs.source_dir)) }}-
             release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
       - run: python -m pip install -r "$RUNNER_TEMP/release-tools/requirements-release.txt"
       - name: Select one GoReleaser target
         working-directory: ${{ needs.prepare.outputs.source_dir }}
@@ -263,17 +310,30 @@ jobs:
           TARGET_OS: ${{ matrix.goos }}
           TARGET_ARCH: ${{ matrix.goarch }}
         run: python "$RUNNER_TEMP/release-tools/release_matrix.py" collect --version "$RELEASE_VERSION" --sha "$RELEASE_SHA" --goos "$TARGET_OS" --goarch "$TARGET_ARCH" --output matrix-output
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      - name: Validate and pack binaries for the isolated transfer
+        id: pack
+        env:
+          ARTIFACT_NAME: release-binary-${{ matrix.goos }}-${{ matrix.goarch }}
+          ARTIFACT_PATH: ${{ needs.prepare.outputs.source_dir }}/matrix-output/
+          ARTIFACT_ARCHIVE: ${{ runner.temp }}/outgoing/release-binary-${{ matrix.goos }}-${{ matrix.goarch }}.zip
+        run: python3 -I .artifact-tool/.github/actions/s3-artifact/transfer.py pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: send
         with:
-          operation: upload
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: release-binary-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: ${{ needs.prepare.outputs.source_dir }}/matrix-output/
-          if-no-files-found: error
+          name: input-release-binary-${{ matrix.goos }}-${{ matrix.goarch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/outgoing/release-binary-${{ matrix.goos }}-${{ matrix.goarch }}.zip
           retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: Bind the handoff ID to the producer digest
+        id: bind
+        env:
+          LABEL: release-binary-${{ matrix.goos }}-${{ matrix.goarch }}
+          ID: ${{ steps.send.outputs.artifact-id }}
+          DIGEST: ${{ steps.pack.outputs.digest }}
+        run: |
+          [[ "$ID" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"
       - name: Save updated target cache
         if: ${{ steps.go-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
@@ -283,11 +343,27 @@ jobs:
             ~/.cache/go-build
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
-  release:
+  transfer-binaries:
     needs: [prepare, build-binaries]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/transfer-artifacts.yml
+    with:
+      kind: binaries
+      bindings: ${{ toJSON(needs.build-binaries.outputs) }}
+      targets: ${{ needs.prepare.outputs.matrix }}
+      source: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+      simple: ${{ needs.prepare.outputs.simple }}
+      dry: ${{ needs.prepare.outputs.dry_run }}
+
+  release:
+    outputs:
+      release-dry-run-report: ${{ steps.bind.outputs['release-dry-run-report'] }}
+    needs: [prepare, build-binaries, transfer-binaries]
     runs-on: ubuntu-latest
     permissions:
-      id-token: write
       contents: write
       packages: write
     env:
@@ -319,19 +395,26 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp .artifact-tool/sub2api/.github/release-tools/{release_matrix.py,release-images.sh,requirements-release.txt} "$RUNNER_TEMP/release-tools/"
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        with:
-          operation: download
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          pattern: release-binary-*
-          path: ${{ needs.prepare.outputs.source_dir }}/release-input
-          merge-multiple: true
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Check S3 readback handoff ID
+        env:
+          ID: ${{ needs.transfer-binaries.outputs.readback }}
+        run: '[[ "$ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.transfer-binaries.outputs.readback }}
+          path: ${{ runner.temp }}/received
+          merge-multiple: true
+      - name: Verify S3 readback against the original producer before extraction
+        env:
+          HANDOFF_KIND: binaries
+          HANDOFF_DIR: ${{ runner.temp }}/received
+          HANDOFF_BINDINGS: ${{ toJSON(needs.build-binaries.outputs) }}
+          HANDOFF_MATRIX: ${{ needs.prepare.outputs.matrix }}
+          HANDOFF_DEST: ${{ needs.prepare.outputs.source_dir }}/release-input
+        run: python3 -I .artifact-tool/.github/actions/s3-artifact/handoff.py unpack
       - run: python -m pip install -r "$RUNNER_TEMP/release-tools/requirements-release.txt"
       - name: Verify complete matrix and prepare Docker contexts
         working-directory: ${{ needs.prepare.outputs.source_dir }}
@@ -397,21 +480,36 @@ jobs:
           GITHUB_REPO_NAME: ${{ github.event.repository.name }}
           GITHUB_REPO_OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
-      - name: Upload dry-run checksums and metadata
-        if: ${{ (env.DRY_RUN == 'true') && github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        uses: ./.artifact-tool/.github/actions/s3-artifact
-        with:
-          operation: upload
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: release-dry-run-report
-          path: |
+      - name: Validate and pack report for the isolated transfer
+        id: pack
+        if: ${{ env.DRY_RUN == 'true' }}
+        env:
+          ARTIFACT_NAME: release-dry-run-report
+          ARTIFACT_PATH: |
             ${{ needs.prepare.outputs.source_dir }}/dist/checksums.txt
             ${{ needs.prepare.outputs.source_dir }}/dist/artifacts.json
             ${{ needs.prepare.outputs.source_dir }}/dist/metadata.json
+          ARTIFACT_ARCHIVE: ${{ runner.temp }}/outgoing/release-dry-run-report.zip
+        run: python3 -I .artifact-tool/.github/actions/s3-artifact/transfer.py pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: send
+        if: ${{ env.DRY_RUN == 'true' }}
+        with:
+          name: input-release-dry-run-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/outgoing/release-dry-run-report.zip
+          retention-days: 1
+          compression-level: 0
           if-no-files-found: error
-          retention-days: 3
+      - name: Bind the handoff ID to the producer digest
+        id: bind
+        if: ${{ env.DRY_RUN == 'true' }}
+        env:
+          LABEL: release-dry-run-report
+          ID: ${{ steps.send.outputs.artifact-id }}
+          DIGEST: ${{ steps.pack.outputs.digest }}
+        run: |
+          [[ "$ID" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          echo "$LABEL=$ID:$DIGEST" >> "$GITHUB_OUTPUT"
 
       # Update DockerHub description
       - name: Update DockerHub description
@@ -495,3 +593,19 @@ jobs:
                 parse_mode: "Markdown",
                 disable_web_page_preview: true
               }')"
+
+  transfer-report:
+    needs: [prepare, release]
+    if: ${{ needs.prepare.outputs.dry_run == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/transfer-artifacts.yml
+    with:
+      kind: report
+      bindings: ${{ toJSON(needs.release.outputs) }}
+      targets: ${{ needs.prepare.outputs.matrix }}
+      source: ${{ needs.prepare.outputs.sha }}
+      version: ${{ needs.prepare.outputs.version }}
+      simple: ${{ needs.prepare.outputs.simple }}
+      dry: ${{ needs.prepare.outputs.dry_run }}

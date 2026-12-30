@@ -14,7 +14,9 @@ All build jobs use the commit resolved by `prepare`, including a manual release'
 
 The release action accepts only `shiyi-work/sub2api` (repository ID `1503367311`) on `main` and `v*` tags for push and manual events. Configure `S3_ARTIFACT_BUCKET=shiyi-work-repos-apse1`, `S3_ARTIFACT_REGION=ap-southeast-1` and the project OIDC role in `S3_ARTIFACT_ROLE_ARN` together, after approval. GitHub-hosted jobs use short-lived credentials. Never copy credentials from instance 225, whose attachment grants bucket-wide access.
 
-Every object uses `sub2api/v1/1503367311/<run-id>/<attempt>/<name>.zip`. Scope object reads, writes, tagging and multipart aborts to this project's path. Restrict bucket listing using `s3:prefix` matching `sub2api/v1/1503367311/*`. The prefix alone provides no authorization. Do not list the bucket root, access other projects or grant deletion for transfers. Complete any in-flight runs before switching destinations. Retries read only this run's keys in the configured bucket.
+Every object uses `sub2api/v1/1503367311/<run-id>/<attempt>/<name>.zip`. Scope object reads, writes, tagging and multipart aborts to this project's path. Lightsail uploads use the private `bucket-owner-full-control` canned ACL. Allow `s3:PutObjectAcl` only with that exact `s3:x-amz-acl` value. Restrict bucket listing using `s3:prefix` matching `sub2api/v1/1503367311/*`. The prefix alone provides no authorization. Do not list the bucket root, access other projects or grant deletion for transfers. Complete any in-flight runs before switching destinations. Retries read only this run's keys in the configured bucket.
+
+Build and publish jobs have no OIDC permission. They use one-day GitHub artifacts for the handoff to and from the isolated transfer job. The producer sends each artifact ID and ZIP SHA-256 independently through job outputs. The transfer job downloads those IDs, validates the full set, uploads to S3, checks both workflow and application commits, then reads back and verifies every ZIP before forwarding it. Consumers recheck the original producer digests before extraction. A retry can reuse matching bytes from the same run. Missing handoffs or mismatches stop the run.
 
 Uploads are limited to compiled web assets, platform archives with their manifests, and dry-run reports. Non-binary files in a platform archive must match the selected source commit byte for byte. Only reviewed release contents may be transferred. Check sample templates included by GoReleaser before authorizing a release. Exclude credentials, private keys, raw operational configuration, logs and unapproved data. File checks cannot classify arbitrary embedded content.
 
@@ -25,6 +27,8 @@ Run transfer and workflow tests **offline** from the repository root with Python
 ```bash
 python -B -m unittest discover -s .github/actions/s3-artifact -p 'test_*.py' -v
 ```
+
+The manual `verify-s3.yml` check runs only on the authority's main branch. It sends a fixed synthetic page through the real OIDC path without building or publishing any application. Run only with approval. Remove only the exact synthetic object version after verification, using a separate authorized session.
 
 ## Validate without publication
 

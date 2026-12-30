@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -62,6 +63,7 @@ class Transfer(unittest.TestCase):
         self.dest = self.folder / "output"
         self.prefix = "sub2api/v1/1503367311/123/"
         self.store = Store()
+        self.archive = self.folder / "handoff" / "artifact.zip"
         self.client = self.enterContext(patch.object(transfer, "client", return_value=self.store))
         context = patch.dict(os.environ, clear=True, PATH=os.environ["PATH"], HOME=os.environ["HOME"],
                              GITHUB_OUTPUT=str(self.folder / "outputs"),
@@ -69,7 +71,8 @@ class Transfer(unittest.TestCase):
                              GITHUB_REPOSITORY="shiyi-work/sub2api", GITHUB_REPOSITORY_ID="1503367311",
                              GITHUB_RUN_ID="123", ARTIFACT_BUCKET="shiyi-work-repos-apse1",
                              ARTIFACT_REGION="ap-southeast-1",
-                             GITHUB_SHA="a" * 40, GITHUB_RUN_ATTEMPT="1",
+                             GITHUB_SHA="a" * 40, RELEASE_SHA="b" * 40, GITHUB_RUN_ATTEMPT="1",
+                             ARTIFACT_ARCHIVE=str(self.archive),
                              ARTIFACT_DAYS="7", ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error",
                              ARTIFACT_NAME="frontend-dist", ARTIFACT_MERGE="false",
                              ARTIFACT_PATTERN="", ARTIFACT_ID="",
@@ -80,6 +83,10 @@ class Transfer(unittest.TestCase):
     def send(self):
         os.environ["ARTIFACT_OP"] = "upload"
         transfer.main()
+        os.environ["ARTIFACT_EXPECTED_SHA256"] = self.outputs()["digest"]
+
+    def outputs(self):
+        return dict(line.split("=", 1) for line in (self.folder / "outputs").read_text().splitlines())
 
     def receive(self):
         os.environ.update(ARTIFACT_OP="download", ARTIFACT_PATH=str(self.dest))
@@ -90,10 +97,12 @@ class Transfer(unittest.TestCase):
         (self.source / ".hidden").write_bytes(b"ignore")
         self.send()
         key = self.prefix + "1/frontend-dist.zip"
-        self.assertEqual((self.folder / "outputs").read_text(), "artifact-id=" + key + "\n")
+        self.assertEqual(self.outputs()["artifact-id"], key)
+        self.assertEqual(self.outputs()["digest"], hashlib.sha256(self.store.objects[key][0]).hexdigest())
         self.assertEqual(self.store.objects[key][1]["Tagging"], "retention=7")
         self.assertEqual(self.store.objects[key][1]["ChecksumAlgorithm"], "SHA256")
         self.assertEqual(self.store.objects[key][1]["ServerSideEncryption"], "AES256")
+        self.assertEqual(self.store.objects[key][1]["ACL"], "bucket-owner-full-control")
         os.environ.update(GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="", ARTIFACT_ID=key)
         self.receive()
         self.assertEqual((self.dest / "index.html").read_bytes(), b"ok")
@@ -112,10 +121,17 @@ class Transfer(unittest.TestCase):
             transfer.select(objects, self.prefix, 2, "", "", objects[0])
 
     def test_glob_and_merge(self):
+        expected = {}
         for arch in ("amd64", "arm64"):
             self.binary("linux", arch)
             self.send()
+            expected[os.environ["ARTIFACT_NAME"]] = self.outputs()["digest"]
         os.environ.update(ARTIFACT_NAME="", ARTIFACT_PATTERN="release-binary-*", ARTIFACT_MERGE="true")
+        for invalid in ("", self.outputs()["digest"], json.dumps({"unexpected": "a" * 64})):
+            with patch.dict(os.environ, ARTIFACT_EXPECTED_SHA256=invalid), self.assertRaises(ValueError):
+                self.receive()
+        self.assertFalse(self.dest.exists())
+        os.environ["ARTIFACT_EXPECTED_SHA256"] = json.dumps(expected)
         self.receive()
         self.assertEqual(sorted(f.name for f in self.dest.iterdir()), [
             "manifest-linux-amd64.json", "manifest-linux-arm64.json",
@@ -127,7 +143,7 @@ class Transfer(unittest.TestCase):
         (self.source / "index.html").write_text("fixture")
         self.send()
         meta = next(iter(self.store.objects.values()))[1]["Metadata"]
-        for key in ("sha256", "revision"):
+        for key in ("sha256", "revision", "source"):
             with patch.dict(meta, {key: "bad"}), self.assertRaises(ValueError):
                 self.receive()
             self.assertFalse(self.dest.exists())
@@ -304,7 +320,8 @@ class Transfer(unittest.TestCase):
                 z.writestr(member, "fixture")
         data = buf.getvalue()
         key = self.prefix + f"1/{label}.zip"
-        metadata = {"sha256": hashlib.sha256(data).hexdigest(), "revision": os.environ["GITHUB_SHA"]}
+        metadata = {"sha256": hashlib.sha256(data).hexdigest(), "revision": os.environ["GITHUB_SHA"],
+                    "source": os.environ["RELEASE_SHA"]}
         self.store.objects[key] = data, {"Metadata": metadata}
         return key
 
@@ -332,7 +349,8 @@ class Transfer(unittest.TestCase):
         ]:
             os.environ["ARTIFACT_NAME"] = label
             for member in ("release_matrix.py", "requirements-release.txt", "release-images.sh", "VERSION"):
-                self.forged_object(label, members + [member])
+                key = self.forged_object(label, members + [member])
+                os.environ["ARTIFACT_EXPECTED_SHA256"] = hashlib.sha256(self.store.objects[key][0]).hexdigest()
                 with self.subTest(label=label, member=member), self.assertRaisesRegex(ValueError, "Unexpected artifact"):
                     self.receive()
                 self.assertFalse(self.dest.exists())
@@ -431,3 +449,143 @@ class Transfer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manifest"):
             self.send()
         self.assertFalse(self.store.requests)
+
+    def prepare_relay(self):
+        (self.source / "index.html").write_bytes(b"original")
+        transfer.main("pack")
+        self.client.assert_not_called()
+        sha = self.outputs()["digest"]
+        os.environ.update(ARTIFACT_OP="relay", ARTIFACT_PATH=str(self.archive), ARTIFACT_EXPECTED_SHA256=sha)
+        return sha
+
+    def test_isolated_cli_pack_unpack_without_credentials(self):
+        (self.source / "index.html").write_bytes(b"local")
+        script = Path(transfer.__file__).resolve()
+        inputs = {k: os.environ[k] for k in ("GITHUB_WORKSPACE", "GITHUB_OUTPUT", "ARTIFACT_NAME",
+                                             "ARTIFACT_PATH", "ARTIFACT_ARCHIVE", "RELEASE_SHA")}
+        subprocess.run([sys.executable, "-I", str(script), "pack"], env=inputs, check=True)
+        sha = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.assertEqual(self.outputs(), {"digest": sha})
+        with self.assertRaises(FileExistsError):
+            transfer.main("pack")
+        subprocess.run([sys.executable, "-I", str(script), "unpack"], check=True, env={
+            "ARTIFACT_ARCHIVE": str(self.archive), "ARTIFACT_NAME": "frontend-dist",
+            "ARTIFACT_PATH": str(self.dest), "ARTIFACT_EXPECTED_SHA256": sha})
+        self.assertEqual((self.dest / "index.html").read_bytes(), b"local")
+        self.client.assert_not_called()
+
+    def test_relay_verifies_readback_replaces_zip_and_reuses_previous_attempt(self):
+        sha = self.prepare_relay()
+        key = self.prefix + "1/frontend-dist.zip"
+        for attempt in ("1", "1", "2"):
+            inode = self.archive.stat().st_ino
+            os.environ["GITHUB_RUN_ATTEMPT"] = attempt
+            transfer.main()
+            self.assertNotEqual(self.archive.stat().st_ino, inode)
+            self.assertEqual(transfer.digest(self.archive), sha)
+            self.assertEqual(self.outputs()["artifact-id"], key)
+        self.assertEqual(self.store.objects[key][1]["Metadata"],
+                         {"source": "b" * 40, "revision": "a" * 40, "sha256": sha})
+        self.assertEqual([op for op, _, _ in self.store.requests],
+                         ["list", "put", "head", "get", "list", "head", "get", "list", "head", "get"])
+        os.environ["ARTIFACT_PATH"] = str(self.dest)
+        transfer.main("unpack")
+        self.assertEqual((self.dest / "index.html").read_bytes(), b"original")
+
+    def test_relay_conflicting_commits_or_digest_never_overwrite(self):
+        sha = self.prepare_relay()
+        transfer.main()
+        key = self.outputs()["artifact-id"]
+        inode = self.archive.stat().st_ino
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        for field in ("RELEASE_SHA", "GITHUB_SHA"):
+            with patch.dict(os.environ, {field: "c" * 40}), self.assertRaisesRegex(ValueError, "metadata"):
+                transfer.main()
+        # Even a replacement object with matching self-reported metadata is untrusted.
+        self.forged_object("frontend-dist", ["index.html"])
+        self.assertNotEqual(sha, self.store.objects[key][1]["Metadata"]["sha256"])
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            transfer.main()
+        self.assertEqual(self.archive.stat().st_ino, inode)
+        self.assertEqual([op for op, _, _ in self.store.requests].count("put"), 1)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.receive()
+        self.assertFalse(self.dest.exists())
+
+    def test_corrupt_s3_readback_does_not_replace_local_zip(self):
+        sha = self.prepare_relay()
+        inode = self.archive.stat().st_ino
+        with patch.object(self.store, "download_file", side_effect=lambda b, k, f: Path(f).write_bytes(b"changed")):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                transfer.main()
+        self.assertEqual(self.archive.stat().st_ino, inode)
+        self.assertEqual(transfer.digest(self.archive), sha)
+        self.assertNotIn("artifact-id", self.outputs())
+
+    def test_relay_and_unpack_require_producer_digest_and_allowed_members(self):
+        self.prepare_relay()
+        for value in ("", "invalid", "0" * 64):
+            with patch.dict(os.environ, ARTIFACT_EXPECTED_SHA256=value):
+                for command in (None, "unpack"):
+                    with self.assertRaises(ValueError):
+                        transfer.main(command)
+        with zipfile.ZipFile(self.archive, "a") as z:
+            z.writestr("release_matrix.py", b"unexpected")
+        os.environ["ARTIFACT_EXPECTED_SHA256"] = transfer.digest(self.archive)
+        with self.assertRaisesRegex(ValueError, "Unexpected artifact files"):
+            transfer.main()
+        os.environ["ARTIFACT_PATH"] = str(self.dest)
+        with self.assertRaisesRegex(ValueError, "Unexpected artifact files"):
+            transfer.main("unpack")
+        self.assertFalse(self.dest.exists())
+        self.client.assert_not_called()
+
+    def test_pack_checks_nested_templates_offline(self):
+        sha = self.template_commit()
+        self.binary(extra={"deploy/config.example.yaml": b"modified"}, sha=sha)
+        with self.assertRaisesRegex(ValueError, "changed template"):
+            transfer.main("pack")
+        self.assertFalse(self.archive.exists())
+        self.binary(extra={"deploy/config.example.yaml": b"sample"}, sha=sha)
+        transfer.main("pack")
+        self.client.assert_not_called()
+        os.environ.update(ARTIFACT_OP="relay", ARTIFACT_PATH=str(self.archive),
+                          ARTIFACT_EXPECTED_SHA256=self.outputs()["digest"])
+        transfer.main()
+        os.environ["ARTIFACT_PATH"] = str(self.dest)
+        transfer.main("unpack")
+        self.assertTrue((self.dest / "manifest-linux-amd64.json").is_file())
+
+    def test_relay_rechecks_nested_members_and_manifest_without_checkout(self):
+        for goos in ("linux", "windows"):
+            platform = self.binary(goos, extra={"deploy/internal.log": b"unapproved"})
+            self.archive.parent.mkdir(exist_ok=True)
+            with zipfile.ZipFile(self.archive, "w") as z:
+                for entry in platform.parent.iterdir():
+                    z.write(entry, entry.name)
+            os.environ.update(ARTIFACT_OP="relay", ARTIFACT_PATH=str(self.archive),
+                              ARTIFACT_EXPECTED_SHA256=transfer.digest(self.archive))
+            with self.subTest(goos=goos), self.assertRaisesRegex(ValueError, "Unexpected release member"):
+                transfer.main()
+            with patch.dict(os.environ, RELEASE_SHA="c" * 40), self.assertRaisesRegex(ValueError, "manifest"):
+                transfer.main()
+        self.client.assert_not_called()
+
+    def test_relay_rejects_symlinks_and_missing_source_before_access(self):
+        self.prepare_relay()
+        link = self.folder / "link.zip"
+        link.symlink_to(self.archive)
+        with patch.dict(os.environ, ARTIFACT_PATH=str(link)), self.assertRaisesRegex(ValueError, "regular ZIP"):
+            transfer.main()
+        with patch.dict(os.environ, RELEASE_SHA=""), self.assertRaisesRegex(ValueError, "commit SHAs"):
+            transfer.main()
+        self.client.assert_not_called()
+
+    def test_single_download_requires_independent_producer_digest(self):
+        (self.source / "index.html").write_bytes(b"ok")
+        self.send()
+        del os.environ["ARTIFACT_EXPECTED_SHA256"]
+        with self.assertRaisesRegex(ValueError, "producer"):
+            self.receive()
+        self.assertNotIn("get", [op for op, _, _ in self.store.requests])
+        self.assertFalse(self.dest.exists())
