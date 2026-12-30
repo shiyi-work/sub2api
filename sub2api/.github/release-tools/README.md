@@ -8,7 +8,7 @@ Go caches are isolated by target and refreshed on each source commit, with fallb
 
 A tag push is rejected in `prepare`, before anything is built or published, unless `backend/cmd/server/VERSION` at the tagged commit already equals the tag version: commit the VERSION bump first, then tag that commit. Source builds of the tag (`go build`, GitHub source archives, Docker builds without `.git`) embed that file. To re-release an older tag created before this rule, run the workflow manually with `allow_version_mismatch=true`; it then emits a warning and builds with the tag version.
 
-All build jobs use the commit resolved by `prepare`, including a manual release's selected tag. Helper scripts come from the workflow revision and are passed as a run-local artifact, so older application tags do not need to contain the new scripts. The workflow serializes release runs to prevent simultaneous updates to moving image tags.
+All build jobs use the commit resolved by `prepare`, including a manual release's selected tag. Each consumer checks out release tools directly at the workflow SHA. The validated version is passed as a job output. Shared storage never supplies release scripts or VERSION. The workflow serializes release runs to prevent simultaneous updates to moving image tags.
 
 ## Private intermediate artifacts
 
@@ -16,7 +16,7 @@ The release action accepts only `shiyi-work/sub2api` (repository ID `1503367311`
 
 Every object uses `sub2api/v1/1503367311/<run-id>/<attempt>/<name>.zip`. Scope object reads, writes, tagging and multipart aborts to this project's path. Restrict bucket listing using `s3:prefix` matching `sub2api/v1/1503367311/*`. The prefix alone provides no authorization. Do not list the bucket root, access other projects or grant deletion for transfers. Complete any in-flight runs before switching destinations. Retries read only this run's keys in the configured bucket.
 
-Uploads are limited to the three required release tools, VERSION, compiled web assets, platform archives with their manifests, and dry-run reports. Non-binary files in a platform archive must match the selected source commit byte for byte. Only reviewed release contents may be transferred. Check sample templates included by GoReleaser before authorizing a release. Exclude credentials, private keys, raw operational configuration, logs and unapproved data. File checks cannot classify arbitrary embedded content.
+Uploads are limited to compiled web assets, platform archives with their manifests, and dry-run reports. Non-binary files in a platform archive must match the selected source commit byte for byte. Only reviewed release contents may be transferred. Check sample templates included by GoReleaser before authorizing a release. Exclude credentials, private keys, raw operational configuration, logs and unapproved data. File checks cannot classify arbitrary embedded content.
 
 The 5 GB plan is shared across projects and object versions. The single-archive size guard cannot determine remaining capacity. Confirm a storage budget and an approved project-scoped retention process before use.
 
@@ -30,11 +30,11 @@ python -B -m unittest discover -s .github/actions/s3-artifact -p 'test_*.py' -v
 
 A workflow dry run still requests an OIDC session and uploads private artifacts. It requires explicit authorization for those operations.
 
-Dispatch the reviewed workflow on `main` and select the application revision to check:
+Run the workflow on `main` with a release tag, `main` or a full commit SHA already in the history of the authority’s main branch. The read-only prepare job rejects forks, arbitrary branches, unmerged targets and moved tag references before any job with OIDC permission starts. For a tag-triggered workflow the requested tag must match the workflow ref and commit.
 
 ```bash
 gh workflow run release.yml --repo shiyi-work/sub2api --ref main \
-  -f tag=<branch> -f dry_run=true -f simple_release=false
+  -f tag=main -f dry_run=true -f simple_release=false
 ```
 
 A dry run builds all selected archives and both runtime images, verifies artifact provenance and produces the final checksum file. It exports images locally as OCI archives instead of pushing them. It skips registry logins, GitHub Release publication, DockerHub description updates, and Telegram notifications. Test the simple path separately with `simple_release=true`.

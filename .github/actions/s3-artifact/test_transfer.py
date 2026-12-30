@@ -1,4 +1,5 @@
 """Offline transfer checks with an in-memory object store and no AWS SDK."""
+import hashlib
 import io
 import json
 import os
@@ -102,10 +103,11 @@ class Transfer(unittest.TestCase):
                                                ("head", bucket, key), ("get", bucket, key)])
 
     def test_scope_and_retry(self):
-        objects = ["sub2api/v1/11/123/1/app.zip", "sub2api/v1/1503367311/124/1/app.zip",
-                   self.prefix + "3/app.zip", self.prefix + "1/app.zip", self.prefix + "2/app.zip"]
-        actual = transfer.select(objects, self.prefix, 2, "app", "", "")
-        self.assertEqual(actual["app"], self.prefix + "2/app.zip")
+        objects = ["sub2api/v1/11/123/1/frontend-dist.zip", "sub2api/v1/1503367311/124/1/frontend-dist.zip",
+                   self.prefix + "1/release-tooling.zip", self.prefix + "1/version-file.zip"]
+        objects.extend(self.prefix + f"{attempt}/frontend-dist.zip" for attempt in (3, 1, 2))
+        actual = transfer.select(objects, self.prefix, 2, "frontend-dist", "", "")
+        self.assertEqual(actual["frontend-dist"], self.prefix + "2/frontend-dist.zip")
         with self.assertRaises(FileNotFoundError):
             transfer.select(objects, self.prefix, 2, "", "", objects[0])
 
@@ -132,11 +134,13 @@ class Transfer(unittest.TestCase):
 
     def test_reject_paths(self):
         for name in ("../x", "/x", "x/../y", "x\\y", "c:bad"):
+            with self.assertRaises(ValueError):
+                transfer.member_parts(name)
             archive = self.folder / "bad.zip"
             with zipfile.ZipFile(archive, "w") as z:
                 z.writestr(name, "fixture")
             with self.assertRaises(ValueError):
-                transfer.extract(archive, self.dest, set())
+                transfer.extract(archive, self.dest, set(), "frontend-dist")
 
     def test_glob_roots_and_metadata(self):
         for name in ("a.txt", "b.txt", "ignore.log"):
@@ -269,25 +273,69 @@ class Transfer(unittest.TestCase):
         self.assertEqual(self.store.requests, [("list", "shiyi-work-repos-apse1", project)] * 2)
 
     def test_known_release_paths_and_legacy_root(self):
+        (self.source / "assets").mkdir()
+        for name in ("index.html", "logo.svg", "assets/app-hash.js", "assets/main.css", "assets/icon.svg"):
+            (self.source / name).write_text("ok")
+        self.send()
+        os.environ.update(GITHUB_WORKSPACE=str(self.root), GITHUB_RUN_ATTEMPT="2")
+        self.send()
+        self.assertEqual(len(self.store.objects), 2)
+
+    def test_no_upload_of_workflow_tools_or_version(self):
         tools = self.folder / "release-tools"
         tools.mkdir()
         names = ["release_matrix.py", "requirements-release.txt", "release-images.sh"]
         for name in names:
             (tools / name).write_text("ok")
-        os.environ.update(ARTIFACT_NAME="release-tooling", ARTIFACT_PATH="\n".join(str(tools / n) for n in names))
-        self.send()
-        (self.source / "assets").mkdir()
-        for name in ("index.html", "logo.svg", "assets/app-hash.js", "assets/main.css", "assets/icon.svg"):
-            (self.source / name).write_text("ok")
-        os.environ.update(ARTIFACT_NAME="frontend-dist", ARTIFACT_PATH=str(self.source))
-        self.send()
-        os.environ.update(ARTIFACT_NAME="version-file", GITHUB_WORKSPACE=str(self.root))
         version = self.root / "backend/cmd/server/VERSION"
         version.parent.mkdir(parents=True)
         version.write_text("1.2.3\n")
-        os.environ["ARTIFACT_PATH"] = str(version)
-        self.send()
-        self.assertEqual(len(self.store.objects), 3)
+        for label, path in [("release-tooling", str(tools)), ("version-file", str(version))]:
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "Unsupported release artifact"):
+                os.environ.update(ARTIFACT_NAME=label, ARTIFACT_PATH=path)
+                self.send()
+        self.client.assert_not_called()
+
+    def forged_object(self, label, members):
+        # A matching hash and workflow revision prove neither provenance nor authority.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for member in members:
+                z.writestr(member, "fixture")
+        data = buf.getvalue()
+        key = self.prefix + f"1/{label}.zip"
+        metadata = {"sha256": hashlib.sha256(data).hexdigest(), "revision": os.environ["GITHUB_SHA"]}
+        self.store.objects[key] = data, {"Metadata": metadata}
+        return key
+
+    def test_forged_tools_and_version_rejected_for_all_selectors(self):
+        self.forged_object("frontend-dist", ["index.html"])
+        os.environ.update(GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="")
+        tools = ["release_matrix.py", "requirements-release.txt", "release-images.sh"]
+        for label, members in [("release-tooling", tools), ("version-file", ["VERSION"])]:
+            key = self.forged_object(label, members)
+            for selector in [{"ARTIFACT_NAME": label}, {"ARTIFACT_ID": key}, {"ARTIFACT_PATTERN": "*"}]:
+                with self.subTest(label=label, selector=selector), patch.dict(os.environ, selector):
+                    with self.assertRaisesRegex(ValueError, "Unsupported release artifact"):
+                        self.receive()
+                    self.assertFalse(self.dest.exists())
+            del self.store.objects[key]
+        # Only the wildcard selectors require a listing. No object is read, even on retry.
+        self.assertEqual(self.store.requests, [("list", transfer.BUCKET, self.prefix)] * 2)
+
+    def test_forged_tools_inside_allowed_label_rejected_before_extraction(self):
+        os.environ.update(RELEASE_VERSION="1.2.3", DRY_RUN="true")
+        for label, members in [
+            ("frontend-dist", ["index.html"]),
+            ("release-binary-linux-amd64", ["manifest-linux-amd64.json", "sub2api_1.2.3_linux_amd64.tar.gz"]),
+            ("release-dry-run-report", ["metadata.json", "artifacts.json", "checksums.txt"]),
+        ]:
+            os.environ["ARTIFACT_NAME"] = label
+            for member in ("release_matrix.py", "requirements-release.txt", "release-images.sh", "VERSION"):
+                self.forged_object(label, members + [member])
+                with self.subTest(label=label, member=member), self.assertRaisesRegex(ValueError, "Unexpected artifact"):
+                    self.receive()
+                self.assertFalse(self.dest.exists())
 
     def test_dry_run_metadata_including_simple_mode(self):
         output = self.root / "dist"

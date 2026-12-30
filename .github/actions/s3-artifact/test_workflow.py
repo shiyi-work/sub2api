@@ -1,6 +1,8 @@
-"""Offline release wiring checks. Only the composite action's Bash guard is run."""
+"""Offline release wiring checks. Only guards and local Git operations run."""
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -59,7 +61,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(RELEASE["permissions"], {"contents": "read"})
         jobs = RELEASE["jobs"]
         writers = {name for name, job in jobs.items() if job.get("permissions", {}).get("id-token") == "write"}
-        self.assertEqual(writers, {"prepare", "build-frontend", "build-binaries", "release"})
+        self.assertEqual(writers, {"build-frontend", "build-binaries", "release"})
         scope = ("github.repository == 'shiyi-work/sub2api' && "
                  "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && "
                  "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))")
@@ -78,11 +80,79 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(inputs["role-arn"], "${{ vars.S3_ARTIFACT_ROLE_ARN }}")
                 dry = "(env.DRY_RUN == 'true') && " if inputs.get("name") == "release-dry-run-report" else ""
                 self.assertEqual(" ".join(step["if"].split()), "${{ " + dry + scope + " }}")
-                if inputs["operation"] == "upload" and inputs["name"] == "release-tooling":
-                    files = ["release_matrix.py", "requirements-release.txt", "release-images.sh"]
-                    expected = ["${{ runner.temp }}/release-tools/" + file for file in files]
-                    self.assertCountEqual(inputs["path"].splitlines(), expected)
-        shared = ["release-tooling", "frontend-dist", "version-file"]
         binary = "release-binary-${{ matrix.goos }}-${{ matrix.goarch }}"
-        self.assertCountEqual(uploads, shared + [binary, "release-dry-run-report"])
-        self.assertCountEqual(downloads, shared + ["release-tooling", "release-binary-*"])
+        self.assertCountEqual(uploads, ["frontend-dist", binary, "release-dry-run-report"])
+        self.assertCountEqual(downloads, ["frontend-dist", "release-binary-*"])
+        for job in ("build-binaries", "release"):
+            steps = jobs[job]["steps"]
+            checkout = next(x for x in steps if x.get("with", {}).get("path") == ".artifact-tool")
+            self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+            self.assertFalse(checkout["with"]["persist-credentials"])
+            self.assertIn("/sub2api/.github/release-tools/", checkout["with"]["sparse-checkout"])
+            install = next(x for x in steps if "cp .artifact-tool/sub2api/.github/release-tools/" in x.get("run", ""))
+            self.assertLess(steps.index(checkout), steps.index(install))
+            self.assertLess(steps.index(install), next(i for i, x in enumerate(steps)
+                                                     if "/.github/actions/s3-artifact" in x.get("uses", "")))
+
+    def test_mirror_rejected_before_checkout_and_oidc(self):
+        prepare = RELEASE["jobs"]["prepare"]
+        self.assertEqual(prepare["permissions"], {"contents": "read"})
+        guard = prepare["steps"][0]
+        self.assertNotIn("if", guard)
+        for repo, rid, expected in (("shiyi-work/sub2api", "1503367311", True),
+                                    ("shiyi-log/sub2api", "1305003794", False),
+                                    ("shiyi-work/sub2api", "42", False)):
+            with self.subTest(repo=repo, rid=rid):
+                result = subprocess.run(["/bin/bash", "-c", guard["run"]], capture_output=True, timeout=5,
+                                        env={"GITHUB_REPOSITORY": repo, "GITHUB_REPOSITORY_ID": rid,
+                                             "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"})
+                self.assertEqual(result.returncode == 0, expected)
+        for job in ("build-frontend", "build-binaries", "release"):
+            config = RELEASE["jobs"][job]
+            self.assertIn("prepare", config["needs"])
+            self.assertNotIn("if", config)
+            self.assertEqual(config["steps"][0]["with"]["ref"], "${{ needs.prepare.outputs.sha }}")
+
+    def test_manual_targets_must_be_pinned_to_main_history(self):
+        prepare = RELEASE["jobs"]["prepare"]
+        self.assertEqual(prepare["outputs"]["sha"], "${{ steps.trusted.outputs.sha }}")
+        steps = prepare["steps"]
+        guard = next(s for s in steps if s.get("id") == "trusted")
+        self.assertEqual(steps[1]["with"]["fetch-depth"], 0)
+        self.assertEqual(steps[1]["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(steps[2], guard)
+        checkouts = [x["with"]["ref"] for x in steps if x.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(checkouts, ["${{ github.sha }}", "${{ steps.trusted.outputs.sha }}"])
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "GIT_ALLOW_PROTOCOL": "",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GITHUB_OUTPUT": str(folder / "out")}
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                            *args], env=env, cwd=folder, text=True).strip()
+
+        git("init", "-q", "-b", "main")
+        git("commit", "--allow-empty", "-qm", "release")
+        tag = git("rev-parse", "HEAD")
+        git("tag", "-a", "v1.0.0", "-m", "release")
+        git("commit", "--allow-empty", "-qm", "reviewed")
+        main = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", main)
+        git("switch", "-qc", "unreviewed")
+        git("commit", "--allow-empty", "-qm", "outside")
+        other = git("rev-parse", "HEAD")
+        git("tag", "v2.0.0")
+        for ref, sha, target, dry, expected in [
+            ("heads/main", main, "main", True, main), ("heads/main", main, tag, True, tag),
+            ("heads/main", main, "v1.0.0", False, tag), ("tags/v1.0.0", tag, "v1.0.0", False, tag),
+            ("heads/main", main, "unreviewed", True, None), ("heads/main", main, other, True, None),
+            ("heads/main", main, "v2.0.0", False, None), ("heads/main", main, "main", False, None),
+            ("tags/v2.0.0", other, "v2.0.0", False, None), ("tags/v1.0.0", main, "v1.0.0", True, None),
+        ]:
+            with self.subTest(ref=ref, target=target):
+                (folder / "out").write_text("")
+                result = subprocess.run(["/bin/bash", "-c", guard["run"]], cwd=folder, capture_output=True,
+                                        timeout=5, env=env | {"GITHUB_SHA": sha, "GITHUB_REF": "refs/" + ref,
+                                                             "REQUESTED_REF": target, "DRY_RUN": str(dry).lower()})
+                self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                self.assertEqual((folder / "out").read_text(), f"sha={expected}\n" if expected else "")

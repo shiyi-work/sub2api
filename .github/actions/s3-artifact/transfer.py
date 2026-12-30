@@ -21,6 +21,13 @@ REPOSITORY_ID = "1503367311"
 PROJECT = f"sub2api/v1/{REPOSITORY_ID}/"
 SHARED_PLAN_BYTES = 5_000_000_000
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?"
+BINARY = re.compile(r"release-binary-((?:linux|darwin)-(?:amd64|arm64)|windows-amd64)")
+
+
+def check_artifact(name):
+    # Tooling and VERSION must come directly from the workflow, never S3.
+    if name not in ("frontend-dist", "release-dry-run-report") and not BINARY.fullmatch(name):
+        raise ValueError("Unsupported release artifact")
 
 
 def run_prefix():
@@ -149,50 +156,55 @@ def check_archive(path, source, windows):
         raise ValueError("Missing release binary")
 
 
+def validate_members(name, names):
+    """Apply the same allowlist before uploading and before writing downloaded files."""
+    check_artifact(name)
+    if name == "frontend-dist":
+        directory = "backend/internal/web/dist"
+        allowed = "index.html" in names and all(
+            n in ("index.html", "logo.svg") or re.fullmatch(r"assets/[\w.-]+\.(?:js|css|svg)", n)
+            for n in names)
+    elif name == "release-dry-run-report":
+        directory = "dist"
+        required = {"artifacts.json", "metadata.json"}
+        if env.get("SIMPLE_RELEASE") != "true":
+            required.add("checksums.txt")
+        allowed = required <= names <= required | {"checksums.txt"}
+    else:
+        directory = "matrix-output"
+        target = name.removeprefix("release-binary-")
+        goos, arch = target.split("-")
+        version = env["RELEASE_VERSION"]
+        if not re.fullmatch(VERSION, version):
+            raise ValueError("Invalid release version")
+        suffix = "zip" if goos == "windows" else "tar.gz"
+        allowed = names == {f"sub2api_{version}_{goos}_{arch}.{suffix}", f"manifest-{target}.json"}
+    if not allowed:
+        raise ValueError("Unexpected artifact files")
+    return directory
+
+
 def validate_upload(name, entries):
     """Bind each workflow artifact to its expected source and file set."""
     names = {relative for _, relative in entries}
     workspace = Path(env["GITHUB_WORKSPACE"]).resolve()
     # Historical tags can have the application at the checkout root.
     source = workspace / "sub2api" if (workspace / "sub2api/.goreleaser.yaml").is_file() else workspace
+    root = source / validate_members(name, names)
+    if name == "release-dry-run-report" and env.get("DRY_RUN") != "true":
+        raise ValueError("Expected dry run")
+    if any(path.resolve() != root / relative for path, relative in entries):
+        raise ValueError("Unexpected artifact source")
     archive = None
-    if name == "release-tooling":
-        root = Path(env["RUNNER_TEMP"]).resolve() / "release-tools"
-        allowed = names == {"release_matrix.py", "requirements-release.txt", "release-images.sh"}
-    elif name == "version-file":
-        root = source / "backend/cmd/server"
-        allowed = names == {"VERSION"}
-    elif name == "frontend-dist":
-        root = source / "backend/internal/web/dist"
-        allowed = "index.html" in names and all(
-            n in ("index.html", "logo.svg") or re.fullmatch(r"assets/[\w.-]+\.(?:js|css|svg)", n)
-            for n in names)
-    elif name == "release-dry-run-report":
-        root = source / "dist"
-        required = {"artifacts.json", "metadata.json"}
-        if env.get("SIMPLE_RELEASE") != "true":
-            required.add("checksums.txt")
-        allowed = env.get("DRY_RUN") == "true" and required <= names <= required | {"checksums.txt"}
-    elif match := re.fullmatch(r"release-binary-((?:linux|darwin)-(?:amd64|arm64)|windows-amd64)", name):
-        root = source / "matrix-output"
+    if match := BINARY.fullmatch(name):
         goos, arch = match[1].split("-")
         version = env["RELEASE_VERSION"]
-        if not re.fullmatch(VERSION, version):
-            raise ValueError("Invalid release version")
-        suffix = "zip" if goos == "windows" else "tar.gz"
-        archive = f"sub2api_{version}_{goos}_{arch}.{suffix}"
         manifest = f"manifest-{match[1]}.json"
-        allowed = names == {archive, manifest}
-    else:
-        raise ValueError("Unsupported release artifact")
-    if not allowed or any(path.resolve() != root / relative for path, relative in entries):
-        raise ValueError("Unexpected artifact source or files")
+        archive, = names - {manifest}
     for path, relative in entries:
         if relative != archive:
             with path.open("rb") as stream:
                 check_stream(stream)
-    if name == "version-file" and not re.fullmatch(VERSION, (root / "VERSION").read_text().strip()):
-        raise ValueError("Invalid release version")
     if archive:
         expected = {"sha": env["RELEASE_SHA"], "version": version, "target": {"goos": goos, "goarch": arch},
                     "archive": archive, "sha256": digest(root / archive)}
@@ -264,17 +276,19 @@ def select(objects, prefix, attempt, name, pattern, exact):
             continue
         if pattern and not fnmatch.fnmatchcase(label, pattern):
             continue
+        check_artifact(label)
         chosen[label] = max(chosen.get(label, (0, "")), (int(match[1]), key))
     if not chosen:
         raise FileNotFoundError("No matching objects in this workflow run")
     return {label: pair[1] for label, pair in sorted(chosen.items())}
 
 
-def extract(archive, root, written):
+def extract(archive, root, written, label):
     if root.is_symlink():
         raise ValueError("Refusing symlink extraction root")
     root = root.resolve()
     with zipfile.ZipFile(archive) as z:
+        validate_members(label, set(z.namelist()))
         for entry in z.infolist():
             # Producers write regular file entries only.
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
@@ -310,7 +324,7 @@ def download(s3, bucket, prefix, tmp):
         s3.download_file(bucket, key, str(archive))
         if digest(archive) != info.get("sha256"):
             raise ValueError("Artifact checksum mismatch")
-        extract(archive, dest if flat else dest / label, written)
+        extract(archive, dest if flat else dest / label, written, label)
         print("Verified " + key)
 
 
@@ -331,6 +345,8 @@ def main():
     op = env["ARTIFACT_OP"]
     if op not in ("upload", "download", "check-new"):
         raise ValueError("Invalid artifact operation")
+    if op in ("upload", "download") and env["ARTIFACT_NAME"]:
+        check_artifact(env["ARTIFACT_NAME"])
     if op == "download" and env["ARTIFACT_ID"]:
         # Reject foreign keys before even listing this run.
         select([env["ARTIFACT_ID"]], prefix, int(env["GITHUB_RUN_ATTEMPT"]), "", "", "")

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (or a branch/ref for dry run)'
+        description: 'Release tag, or main / full main-history SHA for a dry run'
         required: true
         type: string
       simple_release:
@@ -41,11 +41,10 @@ jobs:
   prepare:
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     outputs:
       source_dir: ${{ steps.layout.outputs.dir }}
-      sha: ${{ steps.plan.outputs.sha }}
+      sha: ${{ steps.trusted.outputs.sha }}
       owner_lower: ${{ steps.plan.outputs.owner_lower }}
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
@@ -54,23 +53,55 @@ jobs:
       simple: ${{ steps.plan.outputs.simple }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
     steps:
-      - name: Require an authorized workflow ref before building
-        if: ${{ github.repository_owner == 'shiyi-work' && !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+      - name: Require the authoritative repository and a release workflow ref
         shell: bash
         run: |
-          echo "::error::Select main as the workflow ref and use the release inputs for the target revision."
-          exit 1
-      - name: Checkout workflow tooling
-        uses: actions/checkout@v6
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != shiyi-work/sub2api || "$GITHUB_REPOSITORY_ID" != 1503367311 ]]; then
+            echo "::error::Only shiyi-work/sub2api can run the release workflow."
+            exit 1
+          fi
+          [[ "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]] || exit 1
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]] || exit 1
+      - name: Checkout workflow tooling and main history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin a reviewed main-history commit before running any application code
+        id: trusted
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          main=refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" "$main"
+          if [[ "$REQUESTED_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            sha=$(git rev-parse --verify "refs/tags/$REQUESTED_REF^{commit}")
+          elif [[ "$DRY_RUN" == true && "$REQUESTED_REF" == main && "$GITHUB_REF" == refs/heads/main ]]; then
+            sha="$GITHUB_SHA"
+          elif [[ "$DRY_RUN" == true && "$REQUESTED_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$(git rev-parse --verify "$REQUESTED_REF^{commit}")
+            [[ "$sha" == "$REQUESTED_REF" ]] || exit 1
+          else
+            echo "::error::Use a release tag, or main / a main-history commit for a dry run."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/$REQUESTED_REF" && "$sha" == "$GITHUB_SHA" ]] || exit 1
+          fi
+          git merge-base --is-ancestor "$sha" "$main"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Preserve tooling for releases of older tags
         run: cp -R sub2api/.github/release-tools "$RUNNER_TEMP/release-tools"
       - name: Checkout selected application source
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ steps.trusted.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Detect the Sub2API source layout at the selected ref
         id: layout
         run: bash "$RUNNER_TEMP/release-tools/source-dir.sh"
@@ -92,40 +123,6 @@ jobs:
           # manual re-release of an older tag may bypass this.
           if [[ "$ALLOW_VERSION_MISMATCH" == true ]]; then args+=(--allow-version-mismatch); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" plan "${args[@]}"
-      - name: Load only the artifact action from this workflow revision
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: .artifact-tool
-          sparse-checkout: .github/actions/s3-artifact
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        with:
-          operation: upload
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: release-tooling
-          path: |
-            ${{ runner.temp }}/release-tools/release_matrix.py
-            ${{ runner.temp }}/release-tools/requirements-release.txt
-            ${{ runner.temp }}/release-tools/release-images.sh
-          if-no-files-found: error
-          retention-days: 1
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        with:
-          operation: upload
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: version-file
-          path: ${{ steps.layout.outputs.dir }}/backend/cmd/server/VERSION
-          if-no-files-found: error
-          retention-days: 1
 
   build-frontend:
     permissions:
@@ -134,8 +131,9 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.prepare.outputs.sha }}
       - uses: pnpm/action-setup@v6
         with:
@@ -184,37 +182,31 @@ jobs:
       RELEASE_DATE: ${{ needs.prepare.outputs.date }}
       RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
-      - name: Load only the artifact action from this workflow revision
+      - name: Load the action and release tools from the pinned workflow revision
         if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .artifact-tool
-          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout: |
+            /.github/actions/s3-artifact/
+            /sub2api/.github/release-tools/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        with:
-          operation: download
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: release-tooling
-          path: ${{ runner.temp }}/release-tools/
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        with:
-          operation: download
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: version-file
-          path: ${{ needs.prepare.outputs.source_dir }}/backend/cmd/server/
+      - name: Install release tools from the workflow checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-tools"
+          cp .artifact-tool/sub2api/.github/release-tools/{release_matrix.py,release-images.sh,requirements-release.txt} "$RUNNER_TEMP/release-tools/"
+      - name: Use the version validated by prepare
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
+        run: printf '%s\n' "$RELEASE_VERSION" > backend/cmd/server/VERSION
       - uses: ./.artifact-tool/.github/actions/s3-artifact
         if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
@@ -304,28 +296,28 @@ jobs:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
-      - name: Load only the artifact action from this workflow revision
+      - name: Load the action and release tools from the pinned workflow revision
         if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .artifact-tool
-          sparse-checkout: .github/actions/s3-artifact
+          sparse-checkout: |
+            /.github/actions/s3-artifact/
+            /sub2api/.github/release-tools/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: ./.artifact-tool/.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-        with:
-          operation: download
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
-          region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: release-tooling
-          path: ${{ runner.temp }}/release-tools/
+      - name: Install release tools from the workflow checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-tools"
+          cp .artifact-tool/sub2api/.github/release-tools/{release_matrix.py,release-images.sh,requirements-release.txt} "$RUNNER_TEMP/release-tools/"
       - uses: ./.artifact-tool/.github/actions/s3-artifact
         if: ${{ github.repository == 'shiyi-work/sub2api' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
