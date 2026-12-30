@@ -96,6 +96,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_mirror_rejected_before_checkout_and_oidc(self):
         prepare = RELEASE["jobs"]["prepare"]
+        self.assertEqual(prepare["if"], "${{ github.repository == 'shiyi-work/sub2api' && "
+                         "github.repository_id == '1503367311' }}")
         self.assertEqual(prepare["permissions"], {"contents": "read"})
         guard = prepare["steps"][0]
         self.assertNotIn("if", guard)

@@ -39,6 +39,7 @@ env:
 
 jobs:
   prepare:
+    if: ${{ github.repository == 'shiyi-work/sub2api' && github.repository_id == '1503367311' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
